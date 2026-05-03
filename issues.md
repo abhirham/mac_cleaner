@@ -1,13 +1,9 @@
-# UI Issues
+# Remaining Issues
 
-- [x] Utility sidebar destinations selected correctly but reused the main cleaner checklist, making Duplicates Finder, Uninstaller, and Storage Analyzer look broken.
-- [x] Settings selected in the sidebar but still showed cleaner metrics, checklist rows, and cleanup inspector copy.
-- [x] The right inspector was always the cleanup item inspector, so non-cleaner destinations showed "No item selected" instead of destination-specific context.
-- [x] Non-cleaner destinations had no compact native header, status summary, or safety boundary.
-- [x] Empty first-run cleaner rows said "run a scan again" before any scan had run.
-- [x] Idle state displayed a tiny progress artifact even when no work was active.
-- [x] Disabled Scan/Clean buttons used prominent styling and looked like broken primary actions during scanning or idle states.
-- [x] The Scan command could visually disappear from the header after changing sidebar tabs even though the accessible button was still present.
-- [x] Scan startup could sit on `0 paths scanned` with generic status text, which made the UI feel frozen.
-- [x] Long or opaque scan paths could dominate or collapse the status line instead of showing a readable abbreviated path.
-- [x] Skipped/permission notice paths were too faint and constrained to one line, making important paths hard to read.
+- [ ] Cancelled scans leave partial scan results selected and cleanable. After starting a scan and pressing Cancel, the app showed `Cancelled`, kept partially discovered safe rows selected, and enabled `Clean`; canceled/partial scan output should either be non-cleanable or restore the last completed scan state.
+- [ ] Default full scan is still slow on large developer/cache trees. With Full Disk Access fixed, the scan completed successfully but walked 536,955 paths and took several minutes; add stronger pruning/fast-path aggregation, an ETA, or clearer scope controls for expensive trees.
+- [ ] Skipped-path reporting is too opaque. The completed scan reported 631 skipped paths but showed only one example path and one generic explanation; skipped paths should be grouped by reason with an expandable detail view.
+- [ ] Utility destinations are still placeholder surfaces. Duplicates Finder, Uninstaller, and Storage Analyzer no longer look broken, but their primary actions are disabled and no real duplicate grouping, app review workflow, or storage drill-down is connected.
+- [ ] Large Files scope is not discoverable as a separate scan. After a default scan it shows `Zero KB` and empty groups while selected cleanup totals from hidden items still keep `Clean` enabled; the UI should explain that Large Files requires its own scan or keep hidden selections more explicit.
+- [ ] Settings does not verify live Full Disk Access status. It shows `/Applications/MacCleaner.app` as the target, but does not confirm whether macOS has actually granted access or provide a recheck/open-settings action.
+- [ ] Scan scope labels are still ambiguous. The `System` scope showed user `~/Library/Caches` and `~/Library/Logs` rows, so the scope names do not clearly communicate whether they mean filesystem ownership, cleanup type, or Apple/system-style data.

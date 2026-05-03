@@ -214,6 +214,49 @@ final class ScanViewModelTests: XCTestCase {
         XCTAssertTrue(viewModel.cleanupPreflight.blockedTargets.first?.reason.contains("disabled") == true)
     }
 
+    func testDefaultScanExcludesBroadLargeFilesUntilLargeFilesScopeIsSelected() async throws {
+        let cacheRule = CleanupRule(
+            displayName: "Stale User Caches",
+            pathRoots: [homeDirectory.appending(path: "Library/Caches", directoryHint: .isDirectory)],
+            category: .junk,
+            risk: .safe,
+            defaultSelection: true,
+            cleanupAction: .permanentDelete,
+            reason: "Test cache rule."
+        )
+        let largeFilesRule = CleanupRule(
+            displayName: "Large Old Files",
+            pathRoots: [homeDirectory.appending(path: "Movies", directoryHint: .isDirectory)],
+            category: .unusedReview,
+            risk: .review,
+            defaultSelection: false,
+            cleanupAction: .moveToTrash,
+            reason: "Test large files rule."
+        )
+        let recorder = ScanRuleRecorder()
+        let scanner = ScanRunner { roots, rules, _, _, _ in
+            await recorder.record(roots: roots, rules: rules)
+            return .empty
+        }
+        let viewModel = ScanViewModel(
+            scanner: scanner,
+            ruleProvider: { _ in [cacheRule, largeFilesRule] },
+            scanRootsProvider: { _ in [] },
+            dateProvider: { self.referenceDate },
+            homeDirectory: homeDirectory,
+            cleanupExecutor: MockCleanupExecutor().runner
+        )
+
+        await viewModel.scan()?.value
+        var recordedRules = await recorder.recordedRules
+        XCTAssertEqual(recordedRules.map(\.displayName), ["Stale User Caches"])
+
+        viewModel.selectSidebar(.scope(.largeFiles))
+        await viewModel.scan()?.value
+        recordedRules = await recorder.recordedRules
+        XCTAssertEqual(recordedRules.map(\.displayName), ["Large Old Files"])
+    }
+
     private func makeViewModel(scanner: ScanRunner) -> ScanViewModel {
         let testReferenceDate = referenceDate
         return ScanViewModel(
@@ -265,6 +308,16 @@ final class ScanViewModelTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(10))
         }
         return condition()
+    }
+}
+
+private actor ScanRuleRecorder {
+    private(set) var recordedRoots: [URL] = []
+    private(set) var recordedRules: [CleanupRule] = []
+
+    func record(roots: [URL], rules: [CleanupRule]) {
+        recordedRoots = roots
+        recordedRules = rules
     }
 }
 

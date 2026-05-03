@@ -78,6 +78,69 @@ final class AsyncFileScannerFixtureTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(result.scannedPathCount, 4)
     }
 
+    func testScannerPublishesProgressItemsBeforeCompletion() async throws {
+        let fixture = try ScannerFixture(testCase: self)
+        let cacheRoot = try fixture.directory(".npm/_cacache")
+        let staleCacheFile = try fixture.file(
+            ".npm/_cacache/content-v2/sha512/aa/cache.bin",
+            byteCount: 11,
+            modifiedAt: referenceDate.addingTimeInterval(-30 * day)
+        )
+        let rules = ScanRuleCatalog.defaultRules(
+            homeDirectory: fixture.homeDirectory,
+            temporaryDirectory: fixture.temporaryDirectory,
+            referenceDate: referenceDate
+        )
+        let recorder = ScanProgressRecorder()
+
+        let result = await AsyncFileScanner.scan(
+            roots: [cacheRoot],
+            rules: rules,
+            referenceDate: referenceDate,
+            activeApplicationBundleIDs: [],
+            progress: { progress in
+                await recorder.record(progress)
+            }
+        )
+        let snapshots = await recorder.snapshots
+
+        XCTAssertTrue(fixture.containsItem(in: result, including: staleCacheFile))
+        XCTAssertTrue(snapshots.contains { snapshot in
+            snapshot.items.contains { item in
+                item.includedPaths.contains { $0.url.standardizedFileURL == staleCacheFile.standardizedFileURL }
+            }
+        })
+    }
+
+    func testFastClaimedSafeRootsStillApplyAgeThresholds() async throws {
+        let fixture = try ScannerFixture(testCase: self)
+        let oldGradleFile = try fixture.file(
+            ".gradle/caches/modules-2/files-2.1/example/old.bin",
+            byteCount: 17,
+            modifiedAt: referenceDate.addingTimeInterval(-30 * day)
+        )
+        let recentGradleFile = try fixture.file(
+            ".gradle/caches/modules-2/files-2.1/example/recent.bin",
+            byteCount: 19,
+            modifiedAt: referenceDate.addingTimeInterval(-2 * day)
+        )
+        let rules = ScanRuleCatalog.defaultRules(
+            homeDirectory: fixture.homeDirectory,
+            temporaryDirectory: fixture.temporaryDirectory,
+            referenceDate: referenceDate
+        )
+
+        let result = await AsyncFileScanner.scan(
+            roots: [fixture.homeDirectory.appending(path: ".gradle/caches", directoryHint: .isDirectory)],
+            rules: rules,
+            referenceDate: referenceDate,
+            activeApplicationBundleIDs: []
+        )
+
+        XCTAssertTrue(fixture.containsItem(in: result, including: oldGradleFile))
+        XCTAssertFalse(fixture.containsItem(in: result, including: recentGradleFile))
+    }
+
     func testDefaultCatalogScansOldDownloadsAsUnselectedReviewItems() async throws {
         let fixture = try ScannerFixture(testCase: self)
         let oldInstaller = try fixture.file(
@@ -282,5 +345,13 @@ final class AsyncFileScannerFixtureTests: XCTestCase {
         XCTAssertFalse(fixture.containsItem(in: result, including: appleSystemCache))
         XCTAssertTrue(fixture.containsItem(in: result, including: safariCache))
         XCTAssertTrue(fixture.containsItem(in: result, including: thirdPartyCache))
+    }
+}
+
+private actor ScanProgressRecorder {
+    private(set) var snapshots: [ScanProgress] = []
+
+    func record(_ progress: ScanProgress) {
+        snapshots.append(progress)
     }
 }

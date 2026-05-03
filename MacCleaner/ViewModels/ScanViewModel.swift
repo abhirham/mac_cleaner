@@ -283,7 +283,7 @@ final class ScanViewModel: ObservableObject {
         workTask?.cancel()
         let scanID = UUID()
         let referenceDate = dateProvider()
-        let rules = ruleProvider(referenceDate)
+        let rules = rulesForCurrentScan(ruleProvider(referenceDate))
         let roots = scanRootsProvider(rules)
         let activeApplicationBundleIDs = activeApplicationBundleIDsProvider()
         let scanner = scanner
@@ -443,13 +443,15 @@ final class ScanViewModel: ObservableObject {
             return
         }
 
+        let progressItems = progress.items.isEmpty ? scanResult.items : progress.items
         scanResult = ScanResult(
             scannedAt: scannedAt,
-            items: scanResult.items,
+            items: progressItems,
             skippedPaths: progress.skippedPaths,
             permissionErrors: progress.permissionErrors,
             scannedPathCount: progress.scannedPathCount
         )
+        ensureSelectedItemIsVisible()
 
         let issueSuffix = progress.permissionErrors.isEmpty ? "" : " with \(progress.permissionErrors.count) permission \(progress.permissionErrors.count == 1 ? "issue" : "issues")"
         if progress.scannedPathCount == 0, progress.currentPath == nil {
@@ -485,6 +487,18 @@ final class ScanViewModel: ObservableObject {
         }
 
         return "Scan completed"
+    }
+
+    private func rulesForCurrentScan(_ rules: [CleanupRule]) -> [CleanupRule] {
+        if sidebarSelection == .scope(.largeFiles) {
+            return rules.filter(isLargeOldFilesRule)
+        }
+
+        return rules.filter { !isLargeOldFilesRule($0) }
+    }
+
+    private func isLargeOldFilesRule(_ rule: CleanupRule) -> Bool {
+        rule.displayName.localizedCaseInsensitiveContains("large old files")
     }
 
     private func scanStatusDescription(for url: URL) -> String {

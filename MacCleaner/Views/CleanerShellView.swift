@@ -1609,7 +1609,7 @@ private struct CleanupConfirmationSheet: View {
                     .frame(width: 36, height: 36)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Clean Selected Items?")
+                    Text("Clean Allowed Items?")
                         .font(.headline)
 
                     Text("Only allowed cleanup targets will run; blocked and informational rows are skipped.")

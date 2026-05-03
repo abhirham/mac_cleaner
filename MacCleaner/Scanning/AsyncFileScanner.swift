@@ -3,6 +3,7 @@ import Foundation
 struct ScanProgress: Hashable, Sendable {
     var scannedPathCount: Int = 0
     var currentPath: URL?
+    var items: [ScanItem] = []
     var skippedPaths: [SkippedPath] = []
     var permissionErrors: [PermissionIssue] = []
 }
@@ -46,11 +47,12 @@ private struct ScanOperation: Sendable {
     func run() async -> ScanResult {
         let fileManager = FileManager.default
         await progress?(Self.progressSnapshot(
-            scannedPathCount: 0,
-            currentPath: nil,
-            skippedPaths: [],
-            permissionErrors: []
-        ))
+                scannedPathCount: 0,
+                currentPath: nil,
+                aggregates: nil,
+                skippedPaths: [],
+                permissionErrors: []
+            ))
 
         let installedApplications = InstalledApplicationIndex.make(fileManager: fileManager, rules: rules)
         let activeBrowserSkips = Self.activeBrowserSkips(for: rules, activeApplicationBundleIDs: activeApplicationBundleIDs)
@@ -76,6 +78,7 @@ private struct ScanOperation: Sendable {
             await progress?(Self.progressSnapshot(
                 scannedPathCount: 0,
                 currentPath: firstRoot,
+                aggregates: nil,
                 skippedPaths: skippedPaths,
                 permissionErrors: permissionErrors
             ))
@@ -85,6 +88,14 @@ private struct ScanOperation: Sendable {
             if Task.isCancelled {
                 break
             }
+
+            await progress?(Self.progressSnapshot(
+                scannedPathCount: scannedPathCount,
+                currentPath: root,
+                aggregates: nil,
+                skippedPaths: skippedPaths,
+                permissionErrors: permissionErrors
+            ))
 
             guard let rootResource = Self.resourceValues(
                 for: root,
@@ -117,11 +128,12 @@ private struct ScanOperation: Sendable {
             if shouldStop {
                 break
             }
-            if scannedPathCount.isMultiple(of: 250), scannedPathCount != lastReportedPathCount {
+            if scannedPathCount != lastReportedPathCount {
                 lastReportedPathCount = scannedPathCount
                 await progress?(Self.progressSnapshot(
                     scannedPathCount: scannedPathCount,
                     currentPath: rootResource.url,
+                    aggregates: shouldReportProgressItems(scannedPathCount) ? aggregates : nil,
                     skippedPaths: skippedPaths,
                     permissionErrors: permissionErrors
                 ))
@@ -204,11 +216,12 @@ private struct ScanOperation: Sendable {
                 if shouldStop {
                     break
                 }
-                if scannedPathCount.isMultiple(of: 250), scannedPathCount != lastReportedPathCount {
+                if shouldReportPathProgress(scannedPathCount, lastReportedPathCount: lastReportedPathCount) {
                     lastReportedPathCount = scannedPathCount
                     await progress?(Self.progressSnapshot(
                         scannedPathCount: scannedPathCount,
                         currentPath: resource.url,
+                        aggregates: shouldReportProgressItems(scannedPathCount) ? aggregates : nil,
                         skippedPaths: skippedPaths,
                         permissionErrors: permissionErrors
                     ))
@@ -225,6 +238,7 @@ private struct ScanOperation: Sendable {
         await progress?(Self.progressSnapshot(
             scannedPathCount: scannedPathCount,
             currentPath: nil,
+            aggregates: aggregates,
             skippedPaths: skippedPaths,
             permissionErrors: permissionErrors
         ))
@@ -265,7 +279,12 @@ private struct ScanOperation: Sendable {
         scannedPathCount += 1
 
         if let claim = Self.deepestClaim(containing: resource.url, claims: claimedDirectories), !resource.isDirectory {
-            add(resource, to: claim.key, aggregates: &aggregates)
+            add(resource, to: claim, installedApplications: installedApplications, aggregates: &aggregates)
+            return false
+        }
+
+        if resource.isDirectory, let claim = Self.fastClaim(for: resource, rules: rules, skippedRuleIndexes: skippedRuleIndexes) {
+            claimedDirectories.append(claim)
             return false
         }
 
@@ -281,13 +300,43 @@ private struct ScanOperation: Sendable {
 
         if resource.isDirectory {
             if Self.shouldClaimDirectory(resource, for: match.rule) {
-                claimedDirectories.append(ClaimedDirectory(path: resource.url.standardizedFileURL.path, key: match.key))
+                claimedDirectories.append(ClaimedDirectory(
+                    path: resource.url.standardizedFileURL.path,
+                    key: match.key,
+                    mode: .allDescendantFiles
+                ))
             }
             return false
         }
 
         add(resource, to: match.key, aggregates: &aggregates)
         return false
+    }
+
+    private func add(
+        _ resource: FileResourceValues,
+        to claim: ClaimedDirectory,
+        installedApplications: InstalledApplicationIndex,
+        aggregates: inout [AggregationKey: ItemAggregate]
+    ) {
+        switch claim.mode {
+        case .allDescendantFiles:
+            add(resource, to: claim.key, aggregates: &aggregates)
+        case .matchingDescendantFiles:
+            let rule = rules[claim.key.ruleIndex]
+            guard rule.matches(resource.url, modifiedAt: resource.modifiedAt, referenceDate: referenceDate) else {
+                return
+            }
+            guard Self.passesScannerSpecificChecks(
+                resource,
+                rule: rule,
+                matchingRoot: claim.root,
+                installedApplications: installedApplications
+            ) else {
+                return
+            }
+            add(resource, to: claim.key, aggregates: &aggregates)
+        }
     }
 
     private func add(
@@ -306,15 +355,35 @@ private struct ScanOperation: Sendable {
     private static func progressSnapshot(
         scannedPathCount: Int,
         currentPath: URL?,
+        aggregates: [AggregationKey: ItemAggregate]?,
         skippedPaths: [SkippedPath],
         permissionErrors: [PermissionIssue]
     ) -> ScanProgress {
         ScanProgress(
             scannedPathCount: scannedPathCount,
             currentPath: currentPath,
+            items: progressItems(from: aggregates),
             skippedPaths: deduplicatedSkippedPaths(skippedPaths),
             permissionErrors: deduplicatedPermissionErrors(permissionErrors)
         )
+    }
+
+    private static func progressItems(from aggregates: [AggregationKey: ItemAggregate]?) -> [ScanItem] {
+        guard let aggregates, !aggregates.isEmpty else {
+            return []
+        }
+
+        return aggregates.values
+            .map { $0.makeScanItem(sortedIncludedPaths: false) }
+            .sorted(using: ScanItemSortComparator())
+    }
+
+    private func shouldReportPathProgress(_ scannedPathCount: Int, lastReportedPathCount: Int) -> Bool {
+        scannedPathCount.isMultiple(of: 250) && scannedPathCount != lastReportedPathCount
+    }
+
+    private func shouldReportProgressItems(_ scannedPathCount: Int) -> Bool {
+        scannedPathCount.isMultiple(of: 2_500)
     }
 }
 
@@ -507,6 +576,57 @@ private extension ScanOperation {
         return false
     }
 
+    static func fastClaim(
+        for resource: FileResourceValues,
+        rules: [CleanupRule],
+        skippedRuleIndexes: Set<Int>
+    ) -> ClaimedDirectory? {
+        guard resource.isDirectory, !resource.isSymbolicLink else {
+            return nil
+        }
+
+        let directory = resource.url.standardizedFileURL
+        for (index, rule) in rules.enumerated() {
+            guard !skippedRuleIndexes.contains(index) else {
+                continue
+            }
+
+            guard shouldFastClaimDescendants(of: directory, for: rule) else {
+                continue
+            }
+
+            return ClaimedDirectory(
+                path: directory.path,
+                key: AggregationKey(ruleIndex: index, root: directory),
+                mode: .matchingDescendantFiles,
+                root: directory
+            )
+        }
+
+        return nil
+    }
+
+    static func shouldFastClaimDescendants(of directory: URL, for rule: CleanupRule) -> Bool {
+        guard rule.category == .junk, rule.risk == .safe, rule.cleanupAction == .permanentDelete else {
+            return false
+        }
+
+        guard case .any = rule.matcher, rule.minimumAge != nil else {
+            return false
+        }
+
+        let directoryPath = directory.standardizedFileURL.path
+        guard rule.pathRoots.contains(where: { $0.standardizedFileURL.path == directoryPath }) else {
+            return false
+        }
+
+        return !isBroadUserCacheRoot(directory)
+    }
+
+    static func isBroadUserCacheRoot(_ url: URL) -> Bool {
+        url.standardizedFileURL.path.hasSuffix("/Library/Caches")
+    }
+
     static func isLargeOldFilesRule(_ rule: CleanupRule) -> Bool {
         rule.displayName.localizedCaseInsensitiveContains("large old files")
     }
@@ -695,9 +815,23 @@ private struct RuleMatch: Sendable {
     var key: AggregationKey
 }
 
+private enum ClaimedDirectoryMode: Sendable {
+    case allDescendantFiles
+    case matchingDescendantFiles
+}
+
 private struct ClaimedDirectory: Sendable {
     var path: String
     var key: AggregationKey
+    var mode: ClaimedDirectoryMode
+    var root: URL
+
+    init(path: String, key: AggregationKey, mode: ClaimedDirectoryMode, root: URL? = nil) {
+        self.path = path
+        self.key = key
+        self.mode = mode
+        self.root = root ?? key.root
+    }
 }
 
 private struct ItemAggregate: Sendable {
@@ -717,7 +851,7 @@ private struct ItemAggregate: Sendable {
         includedPaths.append(CleanupPath(url: resource.url, byteSize: resource.byteSize, allocatedSize: resource.allocatedSize))
     }
 
-    func makeScanItem() -> ScanItem {
+    func makeScanItem(sortedIncludedPaths: Bool = true) -> ScanItem {
         ScanItem(
             displayName: displayName,
             path: root,
@@ -730,7 +864,7 @@ private struct ItemAggregate: Sendable {
             cleanupAction: rule.cleanupAction,
             lastModified: lastModified,
             lastAccessed: lastAccessed,
-            includedPaths: includedPaths.sorted { $0.url.path < $1.url.path }
+            includedPaths: sortedIncludedPaths ? includedPaths.sorted { $0.url.path < $1.url.path } : includedPaths
         )
     }
 
