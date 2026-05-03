@@ -1,0 +1,24 @@
+.DS_Store
+
+# Xcode build output
+DerivedData/
+build/
+Build/
+*.xcarchive
+*.xcresult
+*.dSYM/
+
+# User-specific Xcode state
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+
+# Swift Package Manager local build output
+.build/
+.swiftpm/
+
+# macOS metadata
+._*
+
+# Local app artifacts
+*.app/

@@ -1,0 +1,614 @@
+import AppKit
+import Foundation
+
+enum CleanerSidebarSelection: Hashable, Sendable {
+    case scope(CleanerScanScope)
+    case filter(CleanerItemFilter)
+    case utility(CleanerUtility)
+    case settings
+}
+
+enum CleanerScanScope: String, CaseIterable, Identifiable, Sendable {
+    case system = "System"
+    case user = "User"
+    case applications = "Applications"
+    case largeFiles = "Large Files"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .system:
+            "desktopcomputer"
+        case .user:
+            "person"
+        case .applications:
+            "app"
+        case .largeFiles:
+            "doc"
+        }
+    }
+}
+
+enum CleanerItemFilter: String, CaseIterable, Identifiable, Sendable {
+    case allItems = "All Items"
+    case safeToClean = "Safe to Clean"
+    case reviewItems = "Review Items"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .allItems:
+            "tray.full"
+        case .safeToClean:
+            "checkmark.shield"
+        case .reviewItems:
+            "exclamationmark.circle"
+        }
+    }
+}
+
+enum CleanerUtility: String, CaseIterable, Identifiable, Sendable {
+    case duplicatesFinder = "Duplicates Finder"
+    case uninstaller = "Uninstaller"
+    case storageAnalyzer = "Storage Analyzer"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .duplicatesFinder:
+            "doc.on.doc"
+        case .uninstaller:
+            "trash"
+        case .storageAnalyzer:
+            "chart.bar.doc.horizontal"
+        }
+    }
+}
+
+enum CleanerRunState: Equatable, Sendable {
+    case idle
+    case scanning
+    case scanCompleted
+    case cleaning
+    case cleanCompleted
+    case cancelled
+}
+
+struct ScanRunner: Sendable {
+    typealias ProgressHandler = AsyncFileScanner.ProgressHandler
+    typealias Operation = @Sendable (
+        _ roots: [URL],
+        _ rules: [CleanupRule],
+        _ referenceDate: Date,
+        _ activeApplicationBundleIDs: Set<String>,
+        _ progress: ProgressHandler?
+    ) async -> ScanResult
+
+    private var operation: Operation
+
+    init(operation: @escaping Operation) {
+        self.operation = operation
+    }
+
+    func scan(
+        roots: [URL],
+        rules: [CleanupRule],
+        referenceDate: Date,
+        activeApplicationBundleIDs: Set<String>,
+        progress: ProgressHandler? = nil
+    ) async -> ScanResult {
+        await operation(roots, rules, referenceDate, activeApplicationBundleIDs, progress)
+    }
+
+    static let live = ScanRunner { roots, rules, referenceDate, activeApplicationBundleIDs, progress in
+        await AsyncFileScanner.scan(
+            roots: roots,
+            rules: rules,
+            referenceDate: referenceDate,
+            activeApplicationBundleIDs: activeApplicationBundleIDs,
+            progress: progress
+        )
+    }
+}
+
+@MainActor
+final class ScanViewModel: ObservableObject {
+    typealias RuleProvider = (Date) -> [CleanupRule]
+    typealias ScanRootsProvider = ([CleanupRule]) -> [URL]
+    typealias ActiveApplicationBundleIDsProvider = () -> Set<String>
+    typealias DateProvider = () -> Date
+
+    @Published private(set) var scanResult: ScanResult
+    @Published private(set) var cleanResult: CleanResult?
+    @Published private(set) var runState: CleanerRunState = .idle
+    @Published var selectedItemID: ScanItem.ID?
+    @Published var sidebarSelection: CleanerSidebarSelection = .filter(.allItems)
+    @Published var statusText = "Ready to scan"
+    @Published var progress: Double?
+    @Published var isConfirmationPresented = false
+
+    private let scanner: ScanRunner
+    private let ruleProvider: RuleProvider
+    private let scanRootsProvider: ScanRootsProvider
+    private let activeApplicationBundleIDsProvider: ActiveApplicationBundleIDsProvider
+    private let dateProvider: DateProvider
+    private let homeDirectory: URL
+    private let cleanupExecutor: CleanupExecutorRunner
+    private var workTask: Task<Void, Never>?
+    private var activeScanID: UUID?
+
+    init(
+        scanResult: ScanResult = .empty,
+        scanner: ScanRunner = .live,
+        ruleProvider: @escaping RuleProvider = { ScanRuleCatalog.defaultRules(referenceDate: $0) },
+        scanRootsProvider: @escaping ScanRootsProvider = { _ in [] },
+        activeApplicationBundleIDsProvider: @escaping ActiveApplicationBundleIDsProvider = {
+            Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        },
+        dateProvider: @escaping DateProvider = { Date() },
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        cleanupExecutor: CleanupExecutorRunner = FileCleanupExecutor.appDefault().runner
+    ) {
+        self.scanResult = scanResult
+        self.scanner = scanner
+        self.ruleProvider = ruleProvider
+        self.scanRootsProvider = scanRootsProvider
+        self.activeApplicationBundleIDsProvider = activeApplicationBundleIDsProvider
+        self.dateProvider = dateProvider
+        self.homeDirectory = homeDirectory.standardizedFileURL
+        self.cleanupExecutor = cleanupExecutor
+        self.selectedItemID = scanResult.items.first?.id
+        if !scanResult.items.isEmpty {
+            self.runState = .scanCompleted
+            self.progress = 1
+            self.statusText = "Scan completed"
+        }
+    }
+
+    deinit {
+        workTask?.cancel()
+    }
+
+    var items: [ScanItem] {
+        scanResult.items
+    }
+
+    var visibleItems: [ScanItem] {
+        switch sidebarSelection {
+        case .filter(let filter):
+            items(for: filter)
+        case .scope(let scope):
+            items(for: scope)
+        case .utility, .settings:
+            scanResult.items
+        }
+    }
+
+    var selectedItem: ScanItem? {
+        guard let selectedItemID else {
+            return nil
+        }
+
+        return scanResult.items.first { $0.id == selectedItemID }
+    }
+
+    var selectedItems: [ScanItem] {
+        scanResult.items.filter(\.isSelected)
+    }
+
+    var selectedReclaimable: Int64 {
+        scanResult.selectedReclaimable
+    }
+
+    var isScanning: Bool {
+        runState == .scanning
+    }
+
+    var isCleaning: Bool {
+        runState == .cleaning
+    }
+
+    var canClean: Bool {
+        cleanupPlan.confirmationSummary.reclaimableBytes > 0
+            && cleanupExecutor.canExecute(cleanupPlan)
+            && !isScanning
+            && !isCleaning
+    }
+
+    var hasScanStarted: Bool {
+        runState != .idle
+            || scanResult.scannedPathCount > 0
+            || !scanResult.items.isEmpty
+            || !scanResult.skippedPaths.isEmpty
+            || !scanResult.permissionErrors.isEmpty
+    }
+
+    var cleanupPlan: CleanupPlan {
+        CleanupPlanner.makePlan(from: selectedItems)
+    }
+
+    var confirmationSummary: CleanupConfirmationSummary {
+        cleanupPlan.confirmationSummary
+    }
+
+    var resultSummary: String? {
+        guard let cleanResult else {
+            return nil
+        }
+
+        return "\(cleanResult.removedCount) removed, \(cleanResult.trashedCount) moved to Trash, \(cleanResult.skippedCount) skipped, \(cleanResult.failedCount) failed"
+    }
+
+    func selectSidebar(_ selection: CleanerSidebarSelection) {
+        sidebarSelection = selection
+        ensureSelectedItemIsVisible()
+    }
+
+    @discardableResult
+    func scan() -> Task<Void, Never>? {
+        guard !isScanning else {
+            return workTask
+        }
+
+        workTask?.cancel()
+        let scanID = UUID()
+        let referenceDate = dateProvider()
+        let rules = ruleProvider(referenceDate)
+        let roots = scanRootsProvider(rules)
+        let activeApplicationBundleIDs = activeApplicationBundleIDsProvider()
+        let scanner = scanner
+
+        activeScanID = scanID
+        cleanResult = nil
+        progress = nil
+        runState = .scanning
+        statusText = "Preparing scan index"
+        scanResult = ScanResult(scannedAt: referenceDate)
+        selectedItemID = nil
+
+        let sink = ScanProgressSink(viewModel: self, scanID: scanID, scannedAt: referenceDate)
+        workTask = Task {
+            let result = await scanner.scan(
+                roots: roots,
+                rules: rules,
+                referenceDate: referenceDate,
+                activeApplicationBundleIDs: activeApplicationBundleIDs,
+                progress: { progress in
+                    await sink.apply(progress)
+                }
+            )
+
+            sink.finish(result)
+        }
+
+        return workTask
+    }
+
+    func cancel() {
+        workTask?.cancel()
+        workTask = nil
+        activeScanID = nil
+        progress = nil
+        runState = .cancelled
+        statusText = "Cancelled"
+    }
+
+    func presentConfirmation() {
+        guard canClean else {
+            return
+        }
+
+        isConfirmationPresented = true
+    }
+
+    func runCleanup() {
+        let plan = cleanupPlan
+        isConfirmationPresented = false
+        activeScanID = nil
+        workTask?.cancel()
+        progress = 0
+        statusText = "Validating cleanup plan"
+        runState = .cleaning
+
+        let cleanupExecutor = cleanupExecutor
+        workTask = Task { [weak self] in
+            let checkpoints: [(Double, String)] = [
+                (0.25, "Validating selected cleanup targets"),
+                (0.52, "Moving review items to Trash"),
+                (0.76, "Running supported tool cleanup"),
+                (1.0, "Cleanup completed")
+            ]
+
+            for checkpoint in checkpoints {
+                try? await Task.sleep(for: .milliseconds(240))
+                guard !Task.isCancelled else {
+                    return
+                }
+
+                await MainActor.run { [weak self] in
+                    self?.progress = checkpoint.0
+                    self?.statusText = checkpoint.1
+                }
+            }
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            let result = await cleanupExecutor.execute(plan)
+            await MainActor.run { [weak self] in
+                guard let self, self.runState == .cleaning else {
+                    return
+                }
+
+                cleanResult = result
+                applyCleanResult(result)
+                statusText = "Cleanup completed"
+                runState = .cleanCompleted
+                progress = 1
+                workTask = nil
+            }
+        }
+    }
+
+    func setSelection(for itemID: ScanItem.ID, isSelected: Bool) {
+        guard let index = scanResult.items.firstIndex(where: { $0.id == itemID }) else {
+            return
+        }
+
+        guard scanResult.items[index].cleanupAction != .informational else {
+            return
+        }
+
+        scanResult.items[index].isSelected = isSelected
+        cleanResult = nil
+    }
+
+    func selectDetails(for itemID: ScanItem.ID) {
+        selectedItemID = itemID
+    }
+
+    func items(in category: CleanupCategory) -> [ScanItem] {
+        visibleItems.filter { $0.category == category }
+    }
+
+    func totalReclaimable(in category: CleanupCategory) -> Int64 {
+        items(in: category).reclaimableByteSize
+    }
+
+    func totalReclaimable(for scope: CleanerScanScope) -> Int64 {
+        items(for: scope).reclaimableByteSize
+    }
+
+    func totalReclaimable(for filter: CleanerItemFilter) -> Int64 {
+        items(for: filter).reclaimableByteSize
+    }
+
+    fileprivate func apply(progress: ScanProgress, scanID: UUID, scannedAt: Date) {
+        guard activeScanID == scanID, isScanning else {
+            return
+        }
+
+        scanResult = ScanResult(
+            scannedAt: scannedAt,
+            items: scanResult.items,
+            skippedPaths: progress.skippedPaths,
+            permissionErrors: progress.permissionErrors,
+            scannedPathCount: progress.scannedPathCount
+        )
+
+        let issueSuffix = progress.permissionErrors.isEmpty ? "" : " with \(progress.permissionErrors.count) permission \(progress.permissionErrors.count == 1 ? "issue" : "issues")"
+        if progress.scannedPathCount == 0, progress.currentPath == nil {
+            statusText = "Preparing scan index\(issueSuffix)"
+        } else if let currentPath = progress.currentPath {
+            statusText = "Scanning \(scanStatusDescription(for: currentPath))\(issueSuffix)"
+        } else {
+            statusText = "Scanning folders\(issueSuffix)"
+        }
+    }
+
+    fileprivate func finishScan(_ result: ScanResult, scanID: UUID) {
+        guard activeScanID == scanID, isScanning else {
+            return
+        }
+
+        activeScanID = nil
+        workTask = nil
+        scanResult = result
+        selectedItemID = visibleItems.first?.id ?? scanResult.items.first?.id
+        progress = 1
+        runState = .scanCompleted
+        statusText = scanCompletionStatus(for: result)
+    }
+
+    private func scanCompletionStatus(for result: ScanResult) -> String {
+        if !result.permissionErrors.isEmpty {
+            return "Scan completed with \(result.permissionErrors.count) permission \(result.permissionErrors.count == 1 ? "issue" : "issues")"
+        }
+
+        if !result.skippedPaths.isEmpty {
+            return "Scan completed with \(result.skippedPaths.count) skipped \(result.skippedPaths.count == 1 ? "path" : "paths")"
+        }
+
+        return "Scan completed"
+    }
+
+    private func scanStatusDescription(for url: URL) -> String {
+        var displayURL = url.standardizedFileURL
+        let lastComponent = displayURL.lastPathComponent
+
+        if isOpaquePathComponent(lastComponent) {
+            displayURL.deleteLastPathComponent()
+        }
+
+        let path = displayURL.path
+        let homePath = homeDirectory.standardizedFileURL.path
+        let displayPath: String
+        if path == homePath {
+            displayPath = "~"
+        } else if path.hasPrefix(homePath + "/") {
+            let relativePath = String(path.dropFirst(homePath.count + 1))
+            displayPath = "~/" + abbreviated(relativePath)
+        } else {
+            displayPath = abbreviated(path)
+        }
+
+        return displayPath
+    }
+
+    private func abbreviated(_ path: String) -> String {
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard components.count > 4 else {
+            return path
+        }
+
+        return ([components[0], "..."] + components.suffix(2)).joined(separator: "/")
+    }
+
+    private func isOpaquePathComponent(_ component: String) -> Bool {
+        guard component.count >= 20 else {
+            return false
+        }
+
+        let allowedCharacters = CharacterSet(charactersIn: "0123456789abcdefABCDEF-")
+        return component.unicodeScalars.allSatisfy { allowedCharacters.contains($0) }
+    }
+
+    private func ensureSelectedItemIsVisible() {
+        guard let selectedItemID, visibleItems.contains(where: { $0.id == selectedItemID }) else {
+            selectedItemID = visibleItems.first?.id ?? scanResult.items.first?.id
+            return
+        }
+    }
+
+    private func items(for scope: CleanerScanScope) -> [ScanItem] {
+        scanResult.items.filter { item in
+            switch scope {
+            case .system:
+                isSystemMaintenanceItem(item)
+            case .user:
+                isPath(item.path, under: homeDirectory)
+            case .applications:
+                item.displayName.localizedCaseInsensitiveContains("application")
+                    || item.displayName.localizedCaseInsensitiveContains("browser")
+                    || item.displayName.localizedCaseInsensitiveContains("simulator")
+                    || item.displayName.localizedCaseInsensitiveContains("xcode")
+            case .largeFiles:
+                item.displayName.localizedCaseInsensitiveContains("large old files")
+                    || item.includedPaths.contains { max($0.byteSize, $0.allocatedSize) >= 1_000_000_000 }
+            }
+        }
+    }
+
+    private func items(for filter: CleanerItemFilter) -> [ScanItem] {
+        switch filter {
+        case .allItems:
+            scanResult.items
+        case .safeToClean:
+            scanResult.items.filter { $0.risk == .safe && $0.category == .junk }
+        case .reviewItems:
+            scanResult.items.filter { $0.category == .unusedReview || $0.risk == .review || $0.risk == .high }
+        }
+    }
+
+    private func isSystemMaintenanceItem(_ item: ScanItem) -> Bool {
+        let path = item.path.standardizedFileURL.path.lowercased()
+        return item.category == .junk
+            && (
+                path.contains("/library/caches")
+                    || path.contains("/library/logs")
+                    || path.hasPrefix("/private/tmp")
+                    || path.hasPrefix("/var/tmp")
+                    || path.contains("/.trash")
+            )
+    }
+
+    private func isPath(_ url: URL, under root: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        let rootPath = root.standardizedFileURL.path
+        return path == rootPath || path.hasPrefix(rootPath + "/")
+    }
+
+    private func applyCleanResult(_ result: CleanResult) {
+        let successfulResults = result.itemResults.filter { $0.status == .removed || $0.status == .trashed }
+        guard !successfulResults.isEmpty else {
+            return
+        }
+
+        let successfulPaths = Set(successfulResults.map { $0.path.standardizedFileURL.path })
+        let successfulCommandItemIDs = Set(successfulResults.map(\.itemID).filter { itemID in
+            scanResult.items.contains { item in
+                guard item.id == itemID else {
+                    return false
+                }
+
+                if case .toolCommand = item.cleanupAction {
+                    return true
+                }
+
+                return false
+            }
+        })
+
+        scanResult.items = scanResult.items.compactMap { item in
+            if successfulCommandItemIDs.contains(item.id) {
+                return nil
+            }
+
+            if !item.includedPaths.isEmpty {
+                let remainingPaths = item.includedPaths.filter { path in
+                    !successfulPaths.contains(path.url.standardizedFileURL.path)
+                }
+
+                guard remainingPaths.count != item.includedPaths.count else {
+                    return item
+                }
+
+                guard !remainingPaths.isEmpty else {
+                    return nil
+                }
+
+                var updatedItem = item
+                updatedItem.includedPaths = remainingPaths
+                updatedItem.byteSize = remainingPaths.reduce(0) { $0 + $1.byteSize }
+                updatedItem.allocatedSize = remainingPaths.reduce(0) { $0 + $1.allocatedSize }
+                updatedItem.isSelected = false
+                return updatedItem
+            }
+
+            if successfulPaths.contains(item.path.standardizedFileURL.path) {
+                return nil
+            }
+
+            return item
+        }
+
+        if let selectedItemID, !scanResult.items.contains(where: { $0.id == selectedItemID }) {
+            self.selectedItemID = visibleItems.first?.id ?? scanResult.items.first?.id
+        }
+    }
+}
+
+@MainActor
+private final class ScanProgressSink {
+    weak var viewModel: ScanViewModel?
+    let scanID: UUID
+    let scannedAt: Date
+
+    init(viewModel: ScanViewModel, scanID: UUID, scannedAt: Date) {
+        self.viewModel = viewModel
+        self.scanID = scanID
+        self.scannedAt = scannedAt
+    }
+
+    func apply(_ progress: ScanProgress) {
+        viewModel?.apply(progress: progress, scanID: scanID, scannedAt: scannedAt)
+    }
+
+    func finish(_ result: ScanResult) {
+        viewModel?.finishScan(result, scanID: scanID)
+    }
+}
