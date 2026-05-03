@@ -139,6 +139,10 @@ final class ScanViewModel: ObservableObject {
     private let cleanupExecutor: CleanupExecutorRunner
     private var workTask: Task<Void, Never>?
     private var activeScanID: UUID?
+    private var cleanupPlanCacheKey: [ScanItem.ID] = []
+    private var cleanupPlanCache = CleanupPlanner.makePlan(from: [])
+    private var cleanupPreflightCacheKey: [ScanItem.ID] = []
+    private var cleanupPreflightCache: CleanupPreflight?
 
     init(
         scanResult: ScanResult = .empty,
@@ -212,10 +216,10 @@ final class ScanViewModel: ObservableObject {
     }
 
     var canClean: Bool {
-        cleanupPlan.confirmationSummary.reclaimableBytes > 0
-            && cleanupExecutor.canExecute(cleanupPlan)
-            && !isScanning
+        !isScanning
             && !isCleaning
+            && selectedReclaimable > 0
+            && cleanupExecutor.canExecute(cleanupPlan)
     }
 
     var hasScanStarted: Bool {
@@ -227,11 +231,34 @@ final class ScanViewModel: ObservableObject {
     }
 
     var cleanupPlan: CleanupPlan {
-        CleanupPlanner.makePlan(from: selectedItems)
+        let currentlySelectedItems = selectedItems
+        let cacheKey = currentlySelectedItems.map(\.id)
+        guard cacheKey != cleanupPlanCacheKey else {
+            return cleanupPlanCache
+        }
+
+        cleanupPlanCache = CleanupPlanner.makePlan(from: currentlySelectedItems)
+        cleanupPlanCacheKey = cacheKey
+        cleanupPreflightCache = nil
+        cleanupPreflightCacheKey = []
+        return cleanupPlanCache
+    }
+
+    var cleanupPreflight: CleanupPreflight {
+        let plan = cleanupPlan
+        let cacheKey = cleanupPlanCacheKey
+        if let cleanupPreflightCache, cleanupPreflightCacheKey == cacheKey {
+            return cleanupPreflightCache
+        }
+
+        let preflight = cleanupExecutor.preflight(plan)
+        cleanupPreflightCache = preflight
+        cleanupPreflightCacheKey = cacheKey
+        return preflight
     }
 
     var confirmationSummary: CleanupConfirmationSummary {
-        cleanupPlan.confirmationSummary
+        cleanupPreflight.executableSummary
     }
 
     var resultSummary: String? {
@@ -306,6 +333,7 @@ final class ScanViewModel: ObservableObject {
 
     func runCleanup() {
         let plan = cleanupPlan
+        let preflight = cleanupExecutor.preflight(plan)
         isConfirmationPresented = false
         activeScanID = nil
         workTask?.cancel()
@@ -315,12 +343,7 @@ final class ScanViewModel: ObservableObject {
 
         let cleanupExecutor = cleanupExecutor
         workTask = Task { [weak self] in
-            let checkpoints: [(Double, String)] = [
-                (0.25, "Validating selected cleanup targets"),
-                (0.52, "Moving review items to Trash"),
-                (0.76, "Running supported tool cleanup"),
-                (1.0, "Cleanup completed")
-            ]
+            let checkpoints = Self.cleanupCheckpoints(for: preflight)
 
             for checkpoint in checkpoints {
                 try? await Task.sleep(for: .milliseconds(240))
@@ -351,6 +374,34 @@ final class ScanViewModel: ObservableObject {
                 progress = 1
                 workTask = nil
             }
+        }
+    }
+
+    private nonisolated static func cleanupCheckpoints(for preflight: CleanupPreflight) -> [(Double, String)] {
+        var messages = ["Validating selected cleanup targets"]
+        let summary = preflight.executableSummary
+
+        if summary.permanentDelete.targetCount > 0 {
+            messages.append("Deleting regenerated junk")
+        }
+
+        if summary.moveToTrash.targetCount > 0 {
+            messages.append("Moving review items to Trash")
+        }
+
+        if summary.toolCommand.targetCount > 0 {
+            messages.append("Running supported tool cleanup")
+        }
+
+        if preflight.nonExecutableTargetCount > 0 {
+            messages.append("Recording skipped cleanup targets")
+        }
+
+        messages.append("Cleanup completed")
+
+        return messages.enumerated().map { index, message in
+            let progress = Double(index + 1) / Double(messages.count)
+            return (progress, message)
         }
     }
 

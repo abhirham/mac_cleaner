@@ -335,7 +335,7 @@ private extension ScanOperation {
         let requested = requestedRoots.map(\.standardizedFileURL)
         var candidates: [URL] = []
 
-        for rule in rules where rule.cleanupAction != .informational {
+        for rule in rules where !isSyntheticOnlyRule(rule) {
             for ruleRoot in rule.pathRoots.map(\.standardizedFileURL) {
                 guard !isUnderAnySkippedRoot(ruleRoot, skippedRoots: excludedRoots) else {
                     continue
@@ -602,7 +602,7 @@ private extension ScanOperation {
         var items: [ScanItem] = []
         let existingKeys = Set(existingItems.map { SyntheticRuleKey(ruleName: $0.displayName, rootPath: $0.path.standardizedFileURL.path) })
 
-        for rule in rules where rule.cleanupAction == .informational || rule.displayName.localizedCaseInsensitiveCompare("Trash") == .orderedSame {
+        for rule in rules where isSyntheticOnlyRule(rule) {
             for root in rule.pathRoots.map(\.standardizedFileURL) {
                 let key = SyntheticRuleKey(ruleName: rule.displayName, rootPath: root.path)
                 guard !existingKeys.contains(key) else {
@@ -667,6 +667,11 @@ private extension ScanOperation {
         }
 
         return candidatePath == rootPath || candidatePath.hasPrefix(rootPath + "/")
+    }
+
+    static func isSyntheticOnlyRule(_ rule: CleanupRule) -> Bool {
+        rule.cleanupAction == .informational
+            || rule.displayName.localizedCaseInsensitiveCompare("Trash") == .orderedSame
     }
 }
 

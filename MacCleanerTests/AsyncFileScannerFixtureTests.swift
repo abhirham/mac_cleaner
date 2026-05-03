@@ -111,6 +111,36 @@ final class AsyncFileScannerFixtureTests: XCTestCase {
         XCTAssertFalse(fixture.containsItem(in: result, including: recentArchive))
     }
 
+    func testDefaultCatalogShowsTrashAsSyntheticWithoutTraversingIt() async throws {
+        let fixture = try ScannerFixture(testCase: self)
+        let trashedDocument = try fixture.file(
+            ".Trash/Important.pdf",
+            byteCount: 41,
+            modifiedAt: referenceDate.addingTimeInterval(-45 * day)
+        )
+        let rules = ScanRuleCatalog.defaultRules(
+            homeDirectory: fixture.homeDirectory,
+            temporaryDirectory: fixture.temporaryDirectory,
+            referenceDate: referenceDate
+        )
+        let trashRoot = fixture.homeDirectory.appending(path: ".Trash", directoryHint: .isDirectory)
+
+        let result = await AsyncFileScanner.scan(
+            roots: [trashRoot],
+            rules: rules,
+            referenceDate: referenceDate,
+            activeApplicationBundleIDs: []
+        )
+
+        let trashItem = try XCTUnwrap(result.items.first { $0.displayName == "Trash" })
+        XCTAssertEqual(trashItem.path.standardizedFileURL, trashRoot.standardizedFileURL)
+        XCTAssertEqual(trashItem.allocatedSize, 0)
+        XCTAssertTrue(trashItem.includedPaths.isEmpty)
+        XCTAssertFalse(trashItem.isSelected)
+        XCTAssertFalse(fixture.containsItem(in: result, including: trashedDocument))
+        XCTAssertEqual(result.scannedPathCount, 0)
+    }
+
     func testDefaultCatalogSkipsActiveChromeCacheButIncludesItWhenClosed() async throws {
         let fixture = try ScannerFixture(testCase: self)
         let chromeCacheFile = try fixture.file(

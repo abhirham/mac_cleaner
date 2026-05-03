@@ -320,6 +320,7 @@ final class CleanupPlanningTests: XCTestCase {
         let executor = FileCleanupExecutor(
             mode: .commit,
             safetyPolicy: .fixtureOnly(allowedRoots: [fixture.root]),
+            toolCommandExecution: .enabled,
             commandRunner: CleanupCommandRunner { command in
                 await recorder.record(command)
             }
@@ -370,7 +371,8 @@ final class CleanupPlanningTests: XCTestCase {
         )
         let executor = FileCleanupExecutor(
             mode: .commit,
-            safetyPolicy: .fixtureOnly(allowedRoots: [fixture.root])
+            safetyPolicy: .fixtureOnly(allowedRoots: [fixture.root]),
+            toolCommandExecution: .enabled
         )
 
         let plan = CleanupPlanner.makePlan(from: [toolItem, infoItem, outsideItem])
@@ -382,6 +384,65 @@ final class CleanupPlanningTests: XCTestCase {
         XCTAssertTrue(result.itemResults.contains { $0.path == brewFile.deletingLastPathComponent() && $0.status == .skipped && ($0.message ?? "").contains("not supported") })
         XCTAssertTrue(result.itemResults.contains { $0.path == URL(filePath: "/") && $0.status == .skipped && ($0.message ?? "").contains("Informational") })
         XCTAssertTrue(result.itemResults.contains { $0.path == outsideFile && $0.status == .skipped && ($0.message ?? "").contains("allowed permanent-delete roots") })
+    }
+
+    func testFileExecutorPreflightBlocksDisabledToolCommandsAndShowsOnlyExecutableTotals() throws {
+        let fixture = try ScannerFixture(testCase: self)
+        let referenceDate = Date()
+        let cacheFile = try fixture.file(
+            "Library/Caches/com.example/stale.cache",
+            byteCount: 13,
+            modifiedAt: referenceDate
+        )
+        let brewFile = try fixture.file(
+            "Library/Caches/Homebrew/bottle.tar.gz",
+            byteCount: 31,
+            modifiedAt: referenceDate
+        )
+        let cacheItem = item(
+            displayName: "Stale User Caches",
+            path: cacheFile.deletingLastPathComponent(),
+            byteSize: 13,
+            allocatedSize: 13,
+            action: .permanentDelete,
+            includedPaths: [CleanupPath(url: cacheFile, byteSize: 13, allocatedSize: 13)]
+        )
+        let toolItem = item(
+            displayName: "Homebrew Download Caches",
+            path: brewFile.deletingLastPathComponent(),
+            byteSize: 31,
+            allocatedSize: 31,
+            action: .toolCommand(ToolCommand(
+                executablePath: "/opt/homebrew/bin/brew",
+                arguments: ["cleanup"],
+                displayName: "Homebrew Cleanup"
+            )),
+            includedPaths: [CleanupPath(url: brewFile, byteSize: 31, allocatedSize: 31)]
+        )
+        let emptyItem = item(
+            displayName: "Empty Cache",
+            path: fixture.homeDirectory.appending(path: "Library/Caches/empty"),
+            byteSize: 0,
+            allocatedSize: 0,
+            action: .permanentDelete
+        )
+        let plan = CleanupPlanner.makePlan(from: [cacheItem, toolItem, emptyItem])
+        let executor = FileCleanupExecutor(
+            mode: .commit,
+            safetyPolicy: .fixtureOnly(allowedRoots: [fixture.root])
+        )
+
+        let preflight = executor.preflight(plan)
+
+        XCTAssertTrue(executor.canExecute(plan))
+        XCTAssertEqual(preflight.executableSummary.permanentDelete.targetCount, 1)
+        XCTAssertEqual(preflight.executableSummary.permanentDelete.allocatedSize, 13)
+        XCTAssertEqual(preflight.executableSummary.toolCommand.targetCount, 0)
+        XCTAssertEqual(preflight.nonExecutableTargetCount, 2)
+        XCTAssertEqual(preflight.nonExecutableAllocatedSize, 31)
+        XCTAssertTrue(preflight.blockedTargets.contains { $0.target.url == brewFile.deletingLastPathComponent() && $0.reason.contains("disabled") })
+        XCTAssertTrue(preflight.plannerSkippedItems.contains { $0.displayName == "Empty Cache" })
+        XCTAssertFalse(executor.canExecute(CleanupPlanner.makePlan(from: [toolItem])))
     }
 
     func testFileExecutorReportsFailuresWithoutDeletingOnExecutorError() async throws {

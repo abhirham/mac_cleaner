@@ -184,6 +184,59 @@ struct CleanupPlan: Hashable, Codable, Sendable {
     }
 }
 
+struct CleanupPreflightBlockedTarget: Identifiable, Hashable, Codable, Sendable {
+    var id: UUID
+    var kind: CleanupPlanGroupKind
+    var target: CleanupPlanTarget
+    var reason: String
+
+    init(
+        id: UUID = UUID(),
+        kind: CleanupPlanGroupKind,
+        target: CleanupPlanTarget,
+        reason: String
+    ) {
+        self.id = id
+        self.kind = kind
+        self.target = target
+        self.reason = reason
+    }
+}
+
+struct CleanupPreflight: Hashable, Codable, Sendable {
+    var executablePlan: CleanupPlan
+    var blockedTargets: [CleanupPreflightBlockedTarget]
+    var plannerSkippedItems: [CleanupPlanSkippedItem]
+
+    static func allowingAllTargets(in plan: CleanupPlan) -> CleanupPreflight {
+        CleanupPreflight(
+            executablePlan: plan,
+            blockedTargets: [],
+            plannerSkippedItems: plan.skippedItems
+        )
+    }
+
+    var executableSummary: CleanupConfirmationSummary {
+        executablePlan.confirmationSummary
+    }
+
+    var hasExecutableTargets: Bool {
+        executableSummary.reclaimableBytes > 0
+    }
+
+    var nonExecutableItemCount: Int {
+        Set(blockedTargets.map(\.target.itemID) + plannerSkippedItems.map(\.itemID)).count
+    }
+
+    var nonExecutableTargetCount: Int {
+        blockedTargets.count + plannerSkippedItems.count
+    }
+
+    var nonExecutableAllocatedSize: Int64 {
+        blockedTargets.reduce(0) { $0 + $1.target.allocatedSize }
+    }
+}
+
 enum CleanupPlanner {
     static func makePlan(from items: [ScanItem], createdAt: Date = .now) -> CleanupPlan {
         var targetsByKind = Dictionary(uniqueKeysWithValues: CleanupPlanGroupKind.allCases.map { ($0, [CleanupPlanTarget]()) })
@@ -290,13 +343,18 @@ enum CleanupPlanner {
 struct CleanupExecutorRunner: Sendable {
     private var executeOperation: @Sendable (CleanupPlan) async -> CleanResult
     private var canExecuteOperation: @Sendable (CleanupPlan) -> Bool
+    private var preflightOperation: @Sendable (CleanupPlan) -> CleanupPreflight
 
     init(
         execute: @escaping @Sendable (CleanupPlan) async -> CleanResult,
-        canExecute: @escaping @Sendable (CleanupPlan) -> Bool
+        canExecute: @escaping @Sendable (CleanupPlan) -> Bool,
+        preflight: (@Sendable (CleanupPlan) -> CleanupPreflight)? = nil
     ) {
         self.executeOperation = execute
         self.canExecuteOperation = canExecute
+        self.preflightOperation = preflight ?? { plan in
+            CleanupPreflight.allowingAllTargets(in: plan)
+        }
     }
 
     func execute(_ plan: CleanupPlan) async -> CleanResult {
@@ -305,6 +363,10 @@ struct CleanupExecutorRunner: Sendable {
 
     func canExecute(_ plan: CleanupPlan) -> Bool {
         canExecuteOperation(plan)
+    }
+
+    func preflight(_ plan: CleanupPlan) -> CleanupPreflight {
+        preflightOperation(plan)
     }
 }
 
@@ -516,7 +578,7 @@ struct CleanupSafetyPolicy: Hashable, Sendable {
     private func contains(_ url: URL, underAny roots: [URL]) -> Bool {
         let path = url.standardizedFileURL.path
         return roots.contains { root in
-            let rootPath = root.standardizedFileURL.path
+            let rootPath = root.path
             guard rootPath != "/" else {
                 return false
             }
@@ -544,6 +606,11 @@ struct CleanupSafetyPolicy: Hashable, Sendable {
 
         return deduplicated
     }
+}
+
+enum CleanupToolCommandExecution: Equatable, Sendable {
+    case disabled
+    case enabled
 }
 
 struct CleanupCommandOutput: Hashable, Sendable {
@@ -691,6 +758,7 @@ struct CleanupFileSystem: Sendable {
 struct FileCleanupExecutor: Sendable {
     var mode: CleanupExecutionMode
     var safetyPolicy: CleanupSafetyPolicy
+    var toolCommandExecution: CleanupToolCommandExecution
     var fileSystem: CleanupFileSystem
     var commandRunner: CleanupCommandRunner
     var dateProvider: @Sendable () -> Date
@@ -698,12 +766,14 @@ struct FileCleanupExecutor: Sendable {
     init(
         mode: CleanupExecutionMode,
         safetyPolicy: CleanupSafetyPolicy,
+        toolCommandExecution: CleanupToolCommandExecution = .disabled,
         fileSystem: CleanupFileSystem = .live,
         commandRunner: CleanupCommandRunner = .live,
         dateProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.mode = mode
         self.safetyPolicy = safetyPolicy
+        self.toolCommandExecution = toolCommandExecution
         self.fileSystem = fileSystem
         self.commandRunner = commandRunner
         self.dateProvider = dateProvider
@@ -730,6 +800,9 @@ struct FileCleanupExecutor: Sendable {
             },
             canExecute: { plan in
                 canExecute(plan)
+            },
+            preflight: { plan in
+                preflight(plan)
             }
         )
     }
@@ -740,6 +813,35 @@ struct FileCleanupExecutor: Sendable {
                 validationMessage(for: target, in: group.kind) == nil
             }
         }
+    }
+
+    func preflight(_ plan: CleanupPlan) -> CleanupPreflight {
+        var executableGroups: [CleanupPlanGroup] = []
+        var blockedTargets: [CleanupPreflightBlockedTarget] = []
+
+        for group in plan.groups {
+            var executableTargets: [CleanupPlanTarget] = []
+
+            for target in group.targets {
+                if let message = validationMessage(for: target, in: group.kind) {
+                    blockedTargets.append(CleanupPreflightBlockedTarget(
+                        kind: group.kind,
+                        target: target,
+                        reason: message
+                    ))
+                } else {
+                    executableTargets.append(target)
+                }
+            }
+
+            executableGroups.append(CleanupPlanGroup(kind: group.kind, targets: executableTargets))
+        }
+
+        return CleanupPreflight(
+            executablePlan: CleanupPlan(createdAt: plan.createdAt, groups: executableGroups),
+            blockedTargets: blockedTargets,
+            plannerSkippedItems: plan.skippedItems
+        )
     }
 
     func execute(_ plan: CleanupPlan) async -> CleanResult {
@@ -871,6 +973,9 @@ struct FileCleanupExecutor: Sendable {
             return nil
 
         case .toolCommand:
+            guard toolCommandExecution == .enabled else {
+                return "Tool-command cleanup is disabled in this build."
+            }
             guard safetyPolicy.allows(target.url, for: kind) else {
                 return "Tool cleanup outside allowed command roots is disabled."
             }

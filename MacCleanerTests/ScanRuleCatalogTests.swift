@@ -43,6 +43,25 @@ final class ScanRuleCatalogTests: XCTestCase {
         XCTAssertEqual(trashRule.cleanupAction, .permanentDelete)
     }
 
+    func testToolCommandRulesStartUnselectedUntilExecutionIsEnabled() throws {
+        let fixture = try ScannerFixture(testCase: self)
+        let rules = ScanRuleCatalog.defaultRules(
+            homeDirectory: fixture.homeDirectory,
+            temporaryDirectory: fixture.temporaryDirectory,
+            referenceDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        let commandRules = rules.filter { rule in
+            if case .toolCommand = rule.cleanupAction {
+                return true
+            }
+            return false
+        }
+
+        XCTAssertFalse(commandRules.isEmpty)
+        XCTAssertTrue(commandRules.allSatisfy { !$0.defaultSelection })
+    }
+
     func testDefaultRulesUseFixtureHomeAndTemporaryDirectoriesForUserScopedRules() throws {
         let fixture = try ScannerFixture(testCase: self)
         let rules = ScanRuleCatalog.defaultRules(
@@ -57,5 +76,21 @@ final class ScanRuleCatalogTests: XCTestCase {
         XCTAssertTrue(flattenedRoots.contains(fixture.homeDirectory.appending(path: "Library/Logs").standardizedFileURL.path))
         XCTAssertTrue(flattenedRoots.contains(fixture.homeDirectory.appending(path: "Downloads").standardizedFileURL.path))
         XCTAssertTrue(flattenedRoots.contains(fixture.temporaryDirectory.standardizedFileURL.path))
+    }
+
+    func testTemporaryFileRuleDoesNotScanBroadSystemTempFolders() throws {
+        let fixture = try ScannerFixture(testCase: self)
+        let rules = ScanRuleCatalog.defaultRules(
+            homeDirectory: fixture.homeDirectory,
+            temporaryDirectory: fixture.temporaryDirectory,
+            referenceDate: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        let tempRule = try XCTUnwrap(rules.first { $0.displayName == "Stale Temporary Files" })
+        let tempRootPaths = Set(tempRule.pathRoots.map(\.standardizedFileURL.path))
+
+        XCTAssertEqual(tempRootPaths, [fixture.temporaryDirectory.standardizedFileURL.path])
+        XCTAssertFalse(tempRootPaths.contains("/private/tmp"))
+        XCTAssertFalse(tempRootPaths.contains("/var/tmp"))
     }
 }

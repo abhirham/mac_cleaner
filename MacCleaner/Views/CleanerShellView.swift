@@ -23,12 +23,11 @@ struct CleanerShellView: View {
         .navigationTitle("Mac Cleaner")
         .sheet(isPresented: $viewModel.isConfirmationPresented) {
             CleanupConfirmationSheet(
-                summary: viewModel.confirmationSummary,
-                skippedItems: viewModel.cleanupPlan.skippedItems,
+                preflight: viewModel.cleanupPreflight,
                 onCancel: { viewModel.isConfirmationPresented = false },
                 onConfirm: viewModel.runCleanup
             )
-            .frame(width: 500)
+            .frame(width: 540)
         }
         .onReceive(NotificationCenter.default.publisher(for: .startCleanerScan)) { _ in
             viewModel.scan()
@@ -1170,7 +1169,7 @@ private struct ActionBadge: View {
         case .moveToTrash:
             "Review"
         case .toolCommand:
-            "Command"
+            "Disabled"
         case .informational:
             "Info"
         }
@@ -1183,7 +1182,7 @@ private struct ActionBadge: View {
         case .moveToTrash:
             .orange
         case .toolCommand:
-            .accentColor
+            .secondary
         case .informational:
             .secondary
         }
@@ -1493,12 +1492,12 @@ private struct InspectorContent: View {
         switch item.cleanupAction {
         case .permanentDelete:
             item.risk == .safe
-                ? ["Regenerated cache or log files", "Temporary app data", "Preview and download cache"]
+                ? ["Only listed stale file targets", "Parent folders are kept", "Regenerated cache, log, or temp data"]
                 : ["Trash contents selected manually", "Permanent deletion requires confirmation"]
         case .moveToTrash:
             ["Reviewable user files", "Moved to Trash in a real cleanup", "Not selected by default"]
         case .toolCommand:
-            ["Tool-managed cache", "Runs a supported cleanup command", "Only supported commands are allowed"]
+            ["Tool-managed cache", "Command cleanup disabled", "Shown for review only"]
         case .informational:
             ["Storage information", "Managed by macOS", "No cleanup action"]
         }
@@ -1524,7 +1523,7 @@ private struct InspectorContent: View {
         case .moveToTrash:
             .orange
         case .toolCommand:
-            .accentColor
+            .secondary
         case .informational:
             .secondary
         }
@@ -1537,7 +1536,7 @@ private struct InspectorContent: View {
         case .moveToTrash:
             "Review Before Cleaning"
         case .toolCommand:
-            "Command Cleanup"
+            "Command Disabled"
         case .informational:
             "Managed by macOS"
         }
@@ -1547,12 +1546,12 @@ private struct InspectorContent: View {
         switch item.cleanupAction {
         case .permanentDelete:
             item.risk == .safe
-                ? "These regenerated files can be permanently deleted after confirmation."
+                ? "Only the listed scanner file targets are permanently deleted after confirmation; parent folders are retained."
                 : "This item is intentionally unselected because permanent deletion cannot be undone."
         case .moveToTrash:
             "Review items move to Trash after confirmation so they can be recovered."
         case .toolCommand:
-            "Mac Cleaner runs only supported tool cleanup commands and records the result."
+            "Mac Cleaner will skip tool commands in this build and record them as not cleaned."
         case .informational:
             "This row is shown for awareness only and is not cleaned automatically."
         }
@@ -1597,8 +1596,7 @@ private struct LocationRow: View {
 }
 
 private struct CleanupConfirmationSheet: View {
-    var summary: CleanupConfirmationSummary
-    var skippedItems: [CleanupPlanSkippedItem]
+    var preflight: CleanupPreflight
     var onCancel: () -> Void
     var onConfirm: () -> Void
 
@@ -1614,7 +1612,7 @@ private struct CleanupConfirmationSheet: View {
                     Text("Clean Selected Items?")
                         .font(.headline)
 
-                    Text("Permanent delete, Trash moves, and supported tool commands are separated before anything runs.")
+                    Text("Only allowed cleanup targets will run; blocked and informational rows are skipped.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -1639,18 +1637,45 @@ private struct CleanupConfirmationSheet: View {
                     title: "Tool commands",
                     subtitle: "\(summary.toolCommand.targetCount) commands",
                     size: summary.toolCommand.allocatedSize,
-                    tint: .accentColor
+                    tint: .secondary
                 )
 
                 ConfirmationSummaryRow(
-                    title: "Informational / skipped",
-                    subtitle: "\(summary.informational.targetCount + skippedItems.count) not cleaned",
-                    size: 0,
+                    title: "Skipped / blocked",
+                    subtitle: "\(preflight.nonExecutableTargetCount) not cleaned",
+                    size: preflight.nonExecutableAllocatedSize,
                     tint: .secondary
                 )
             }
 
-            Text("Permanent deletion cannot be undone in the real cleanup flow. Review items are separated because they should move to Trash instead.")
+            if preflight.nonExecutableTargetCount > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(preflight.blockedTargets.prefix(3)) { blockedTarget in
+                        Text("\(blockedTarget.target.displayName): \(blockedTarget.reason)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    ForEach(preflight.plannerSkippedItems.prefix(max(0, 3 - preflight.blockedTargets.count))) { skippedItem in
+                        Text("\(skippedItem.displayName): \(skippedItem.reason)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    if preflight.nonExecutableTargetCount > 3 {
+                        Text("\(preflight.nonExecutableTargetCount - 3) more targets will be reported as skipped.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+
+            Text("Permanent deletion cannot be undone. Safe rows delete only concrete scanner file targets; review rows move to Trash when enabled.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -1660,12 +1685,16 @@ private struct CleanupConfirmationSheet: View {
                 Button("Cancel", action: onCancel)
                     .keyboardShortcut(.cancelAction)
 
-                Button("Clean Selected Items", action: onConfirm)
+                Button("Clean Allowed Items", action: onConfirm)
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)
+    }
+
+    private var summary: CleanupConfirmationSummary {
+        preflight.executableSummary
     }
 }
 

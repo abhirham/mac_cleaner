@@ -185,6 +185,35 @@ final class ScanViewModelTests: XCTestCase {
         XCTAssertFalse(viewModel.canClean)
     }
 
+    func testCanCleanUsesExecutorPreflightAndBlocksDisabledToolCommands() throws {
+        let toolItem = scanItem(
+            displayName: "Homebrew Download Caches",
+            path: homeDirectory.appending(path: "Library/Caches/Homebrew", directoryHint: .isDirectory),
+            byteSize: 100,
+            allocatedSize: 128,
+            action: .toolCommand(ToolCommand(
+                executablePath: "/opt/homebrew/bin/brew",
+                arguments: ["cleanup"],
+                displayName: "Homebrew Cleanup"
+            ))
+        )
+        let viewModel = ScanViewModel(
+            scanResult: ScanResult(scannedAt: referenceDate, items: [toolItem], scannedPathCount: 3),
+            scanner: ScanRunner { _, _, _, _, _ in .empty },
+            dateProvider: { self.referenceDate },
+            homeDirectory: homeDirectory,
+            cleanupExecutor: FileCleanupExecutor(
+                mode: .commit,
+                safetyPolicy: .fixtureOnly(allowedRoots: [homeDirectory])
+            ).runner
+        )
+
+        XCTAssertFalse(viewModel.canClean)
+        XCTAssertEqual(viewModel.confirmationSummary.toolCommand.targetCount, 0)
+        XCTAssertEqual(viewModel.cleanupPreflight.nonExecutableTargetCount, 1)
+        XCTAssertTrue(viewModel.cleanupPreflight.blockedTargets.first?.reason.contains("disabled") == true)
+    }
+
     private func makeViewModel(scanner: ScanRunner) -> ScanViewModel {
         let testReferenceDate = referenceDate
         return ScanViewModel(
