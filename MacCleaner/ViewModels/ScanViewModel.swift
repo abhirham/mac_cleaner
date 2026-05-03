@@ -9,9 +9,9 @@ enum CleanerSidebarSelection: Hashable, Sendable {
 }
 
 enum CleanerScanScope: String, CaseIterable, Identifiable, Sendable {
-    case system = "System"
-    case user = "User"
-    case applications = "Applications"
+    case system = "Caches & Logs"
+    case user = "Home Folder"
+    case applications = "Apps & Dev"
     case largeFiles = "Large Files"
 
     var id: String { rawValue }
@@ -19,7 +19,7 @@ enum CleanerScanScope: String, CaseIterable, Identifiable, Sendable {
     var systemImage: String {
         switch self {
         case .system:
-            "desktopcomputer"
+            "folder.badge.gearshape"
         case .user:
             "person"
         case .applications:
@@ -65,6 +65,10 @@ enum CleanerUtility: String, CaseIterable, Identifiable, Sendable {
         case .storageAnalyzer:
             "chart.bar.doc.horizontal"
         }
+    }
+
+    static var visibleCases: [CleanerUtility] {
+        [.storageAnalyzer]
     }
 }
 
@@ -143,6 +147,7 @@ final class ScanViewModel: ObservableObject {
     private var cleanupPlanCache = CleanupPlanner.makePlan(from: [])
     private var cleanupPreflightCacheKey: [ScanItem.ID] = []
     private var cleanupPreflightCache: CleanupPreflight?
+    private var preScanSnapshot: ScanStateSnapshot?
 
     init(
         scanResult: ScanResult = .empty,
@@ -207,6 +212,56 @@ final class ScanViewModel: ObservableObject {
         scanResult.selectedReclaimable
     }
 
+    var displayedItems: [ScanItem] {
+        switch sidebarSelection {
+        case .filter(.allItems):
+            scanResult.items
+        case .filter, .scope:
+            visibleItems
+        case .utility, .settings:
+            scanResult.items
+        }
+    }
+
+    var displayedSelectedItems: [ScanItem] {
+        displayedItems.filter(\.isSelected)
+    }
+
+    var displayedReclaimable: Int64 {
+        displayedItems.reclaimableByteSize
+    }
+
+    var displayedSelectedReclaimable: Int64 {
+        displayedSelectedItems.reclaimableByteSize
+    }
+
+    var isShowingScopedCleanerItems: Bool {
+        switch sidebarSelection {
+        case .filter(.allItems):
+            false
+        case .filter, .scope:
+            true
+        case .utility, .settings:
+            false
+        }
+    }
+
+    var scopeGuidance: String? {
+        guard sidebarSelection == .scope(.largeFiles), !isScanning else {
+            return nil
+        }
+
+        if scanResult.items.isEmpty {
+            return "Large Files runs its own focused scan of Downloads, Desktop, Documents, and Movies."
+        }
+
+        if visibleItems.isEmpty {
+            return "No large-file scan results yet. Select Large Files and press Scan to run that focused scan."
+        }
+
+        return nil
+    }
+
     var isScanning: Bool {
         runState == .scanning
     }
@@ -218,7 +273,8 @@ final class ScanViewModel: ObservableObject {
     var canClean: Bool {
         !isScanning
             && !isCleaning
-            && selectedReclaimable > 0
+            && runState != .cancelled
+            && cleanupSelectionItems.reclaimableByteSize > 0
             && cleanupExecutor.canExecute(cleanupPlan)
     }
 
@@ -231,7 +287,7 @@ final class ScanViewModel: ObservableObject {
     }
 
     var cleanupPlan: CleanupPlan {
-        let currentlySelectedItems = selectedItems
+        let currentlySelectedItems = cleanupSelectionItems
         let cacheKey = currentlySelectedItems.map(\.id)
         guard cacheKey != cleanupPlanCacheKey else {
             return cleanupPlanCache
@@ -288,6 +344,7 @@ final class ScanViewModel: ObservableObject {
         let activeApplicationBundleIDs = activeApplicationBundleIDsProvider()
         let scanner = scanner
 
+        preScanSnapshot = snapshotForCancellationRestore()
         activeScanID = scanID
         cleanResult = nil
         progress = nil
@@ -295,6 +352,7 @@ final class ScanViewModel: ObservableObject {
         statusText = "Preparing scan index"
         scanResult = ScanResult(scannedAt: referenceDate)
         selectedItemID = nil
+        invalidateCleanupCaches()
 
         let sink = ScanProgressSink(viewModel: self, scanID: scanID, scannedAt: referenceDate)
         workTask = Task {
@@ -315,12 +373,27 @@ final class ScanViewModel: ObservableObject {
     }
 
     func cancel() {
+        let wasScanning = isScanning
         workTask?.cancel()
         workTask = nil
         activeScanID = nil
         progress = nil
-        runState = .cancelled
-        statusText = "Cancelled"
+        if wasScanning, let snapshot = preScanSnapshot {
+            scanResult = snapshot.scanResult
+            selectedItemID = snapshot.selectedItemID
+            progress = snapshot.progress
+            runState = snapshot.runState
+            statusText = "Cancelled - restored previous scan"
+        } else {
+            runState = .cancelled
+            statusText = "Cancelled"
+            if wasScanning {
+                scanResult = ScanResult(scannedAt: dateProvider())
+                selectedItemID = nil
+            }
+        }
+        preScanSnapshot = nil
+        invalidateCleanupCaches()
     }
 
     func presentConfirmation() {
@@ -416,6 +489,7 @@ final class ScanViewModel: ObservableObject {
 
         scanResult.items[index].isSelected = isSelected
         cleanResult = nil
+        invalidateCleanupCaches()
     }
 
     func selectDetails(for itemID: ScanItem.ID) {
@@ -451,6 +525,7 @@ final class ScanViewModel: ObservableObject {
             permissionErrors: progress.permissionErrors,
             scannedPathCount: progress.scannedPathCount
         )
+        invalidateCleanupCaches()
         ensureSelectedItemIsVisible()
 
         let issueSuffix = progress.permissionErrors.isEmpty ? "" : " with \(progress.permissionErrors.count) permission \(progress.permissionErrors.count == 1 ? "issue" : "issues")"
@@ -475,6 +550,8 @@ final class ScanViewModel: ObservableObject {
         progress = 1
         runState = .scanCompleted
         statusText = scanCompletionStatus(for: result)
+        preScanSnapshot = nil
+        invalidateCleanupCaches()
     }
 
     private func scanCompletionStatus(for result: ScanResult) -> String {
@@ -654,7 +731,50 @@ final class ScanViewModel: ObservableObject {
         if let selectedItemID, !scanResult.items.contains(where: { $0.id == selectedItemID }) {
             self.selectedItemID = visibleItems.first?.id ?? scanResult.items.first?.id
         }
+        invalidateCleanupCaches()
     }
+
+    private var cleanupSelectionItems: [ScanItem] {
+        switch sidebarSelection {
+        case .filter(.allItems):
+            selectedItems
+        case .filter, .scope:
+            displayedSelectedItems
+        case .utility, .settings:
+            selectedItems
+        }
+    }
+
+    private func snapshotForCancellationRestore() -> ScanStateSnapshot? {
+        guard runState == .scanCompleted || runState == .cleanCompleted else {
+            return nil
+        }
+
+        guard !scanResult.items.isEmpty || scanResult.scannedPathCount > 0 else {
+            return nil
+        }
+
+        return ScanStateSnapshot(
+            scanResult: scanResult,
+            selectedItemID: selectedItemID,
+            progress: progress,
+            runState: runState
+        )
+    }
+
+    private func invalidateCleanupCaches() {
+        cleanupPlanCacheKey = []
+        cleanupPlanCache = CleanupPlanner.makePlan(from: [])
+        cleanupPreflightCacheKey = []
+        cleanupPreflightCache = nil
+    }
+}
+
+private struct ScanStateSnapshot {
+    var scanResult: ScanResult
+    var selectedItemID: ScanItem.ID?
+    var progress: Double?
+    var runState: CleanerRunState
 }
 
 @MainActor

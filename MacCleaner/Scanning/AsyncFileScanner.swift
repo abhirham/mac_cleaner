@@ -37,6 +37,25 @@ enum AsyncFileScanner {
     }
 }
 
+enum ScannerTraversalIssueClassifier {
+    static let systemManagedTemporaryContainerReason = "System-managed temporary container is skipped because macOS or another app owns it."
+
+    static func isSystemManagedTemporaryContainer(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix("/private/var/folders/") || path.hasPrefix("/var/folders/") else {
+            return false
+        }
+
+        let components = url.standardizedFileURL.pathComponents
+        guard let temporaryRootIndex = components.lastIndex(of: "T"),
+              components.indices.contains(temporaryRootIndex + 1) else {
+            return false
+        }
+
+        return components[(temporaryRootIndex + 1)...].contains("TemporaryItems")
+    }
+}
+
 private struct ScanOperation: Sendable {
     var roots: [URL]
     var rules: [CleanupRule]
@@ -481,7 +500,11 @@ private extension ScanOperation {
         permissionErrors: inout [PermissionIssue]
     ) {
         if isPermissionDenied(error) {
-            permissionErrors.append(PermissionIssue(url: url, message: error.localizedDescription))
+            if ScannerTraversalIssueClassifier.isSystemManagedTemporaryContainer(url) {
+                skippedPaths.append(SkippedPath(url: url, reason: ScannerTraversalIssueClassifier.systemManagedTemporaryContainerReason))
+            } else {
+                permissionErrors.append(PermissionIssue(url: url, message: error.localizedDescription))
+            }
         } else {
             skippedPaths.append(SkippedPath(url: url, reason: error.localizedDescription))
         }
@@ -598,7 +621,7 @@ private extension ScanOperation {
             return ClaimedDirectory(
                 path: directory.path,
                 key: AggregationKey(ruleIndex: index, root: directory),
-                mode: .matchingDescendantFiles,
+                mode: rule.minimumAge == nil ? .allDescendantFiles : .matchingDescendantFiles,
                 root: directory
             )
         }
@@ -611,7 +634,7 @@ private extension ScanOperation {
             return false
         }
 
-        guard case .any = rule.matcher, rule.minimumAge != nil else {
+        guard case .any = rule.matcher else {
             return false
         }
 
@@ -620,11 +643,7 @@ private extension ScanOperation {
             return false
         }
 
-        return !isBroadUserCacheRoot(directory)
-    }
-
-    static func isBroadUserCacheRoot(_ url: URL) -> Bool {
-        url.standardizedFileURL.path.hasSuffix("/Library/Caches")
+        return true
     }
 
     static func isLargeOldFilesRule(_ rule: CleanupRule) -> Bool {

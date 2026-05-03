@@ -45,7 +45,7 @@ private struct DestinationContentView: View {
         case .utility(let utility):
             UtilityDestinationView(utility: utility, scanResult: viewModel.scanResult)
         case .settings:
-            SettingsDestinationView()
+            SettingsDestinationView(scanResult: viewModel.scanResult)
         }
     }
 }
@@ -60,7 +60,7 @@ private struct DestinationInspectorView: View {
         case .utility(let utility):
             UtilityDetailsInspector(utility: utility)
         case .settings:
-            SettingsDetailsInspector()
+            SettingsDetailsInspector(scanResult: viewModel.scanResult)
         }
     }
 }
@@ -100,7 +100,7 @@ private struct ScanSidebarView: View {
                     }
 
                     SidebarSection(title: "Utilities") {
-                        ForEach(CleanerUtility.allCases) { utility in
+                        ForEach(CleanerUtility.visibleCases) { utility in
                             SidebarButton(
                                 title: utility.rawValue,
                                 systemImage: utility.systemImage,
@@ -224,6 +224,8 @@ private struct MainCleanerView: View {
                 VStack(spacing: 16) {
                     if let resultSummary = viewModel.resultSummary {
                         ResultReportBanner(resultSummary: resultSummary, result: viewModel.cleanResult)
+                    } else if let scopeGuidance = viewModel.scopeGuidance {
+                        GuidanceBanner(message: scopeGuidance)
                     } else if !viewModel.scanResult.permissionErrors.isEmpty || !viewModel.scanResult.skippedPaths.isEmpty {
                         ScanNoticeBanner(
                             skippedPaths: viewModel.scanResult.skippedPaths,
@@ -315,9 +317,9 @@ private struct HeaderMetrics: View {
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
             MetricView(
-                title: "Total Reclaimable",
-                value: viewModel.scanResult.totalReclaimable.formattedByteCount,
-                subtitle: "Found in \(viewModel.scanResult.items.count) items"
+                title: viewModel.isShowingScopedCleanerItems ? "Visible Reclaimable" : "Total Reclaimable",
+                value: viewModel.displayedReclaimable.formattedByteCount,
+                subtitle: "Found in \(viewModel.displayedItems.count) items"
             )
 
             Divider()
@@ -325,9 +327,9 @@ private struct HeaderMetrics: View {
 
             MetricView(
                 title: "Selected",
-                value: viewModel.selectedReclaimable.formattedByteCount,
-                subtitle: "in \(viewModel.selectedItems.count) items",
-                tint: viewModel.selectedReclaimable > 0 ? .green : .secondary
+                value: viewModel.displayedSelectedReclaimable.formattedByteCount,
+                subtitle: "in \(viewModel.displayedSelectedItems.count) items",
+                tint: viewModel.displayedSelectedReclaimable > 0 ? .green : .secondary
             )
         }
     }
@@ -449,6 +451,7 @@ private struct MetricView: View {
 private struct ScanNoticeBanner: View {
     var skippedPaths: [SkippedPath]
     var permissionErrors: [PermissionIssue]
+    @State private var isExpanded = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -465,13 +468,47 @@ private struct ScanNoticeBanner: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
-                if let path = permissionErrors.first?.url.path(percentEncoded: false) ?? skippedPaths.first?.url.path(percentEncoded: false) {
-                    Text(path)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .help(path)
+                if !permissionErrors.isEmpty {
+                    IssueExampleList(
+                        items: permissionErrors.prefix(3).map { IssueExample(path: $0.url.path(percentEncoded: false), detail: $0.message) }
+                    )
+                } else if !skipGroups.isEmpty {
+                    DisclosureGroup(isExpanded: $isExpanded) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(skipGroups.prefix(isExpanded ? 6 : 2)) { group in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("\(group.count)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 36, alignment: .trailing)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(group.reason)
+                                            .font(.caption)
+                                            .lineLimit(2)
+
+                                        Text(group.examplePath)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .help(group.examplePath)
+                                    }
+                                }
+                            }
+
+                            if skipGroups.count > 6, isExpanded {
+                                Text("\(skipGroups.count - 6) more skipped-path groups")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.top, 4)
+                    } label: {
+                        Text(isExpanded ? "Hide skipped-path groups" : "Show skipped-path groups")
+                            .font(.caption.weight(.medium))
+                    }
+                    .font(.caption)
                 }
             }
 
@@ -500,6 +537,87 @@ private struct ScanNoticeBanner: View {
         }
 
         return "Some folders are skipped when apps are running or when symbolic links would leave the scan scope."
+    }
+
+    private var skipGroups: [SkippedPathGroup] {
+        let groups = Dictionary(grouping: skippedPaths) { skippedPath in
+            skippedPath.reason
+        }
+
+        return groups.map { reason, paths in
+            SkippedPathGroup(
+                reason: reason,
+                count: paths.count,
+                examplePath: paths.sorted { $0.url.path < $1.url.path }.first?.url.path(percentEncoded: false) ?? ""
+            )
+        }
+        .sorted {
+            if $0.count == $1.count {
+                return $0.reason < $1.reason
+            }
+            return $0.count > $1.count
+        }
+    }
+}
+
+private struct SkippedPathGroup: Identifiable {
+    var id: String { reason + examplePath }
+    var reason: String
+    var count: Int
+    var examplePath: String
+}
+
+private struct IssueExample: Identifiable {
+    var id: String { path + detail }
+    var path: String
+    var detail: String
+}
+
+private struct IssueExampleList: View {
+    var items: [IssueExample]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(items) { item in
+                Text(item.path)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .help(item.detail.isEmpty ? item.path : "\(item.path)\n\(item.detail)")
+            }
+        }
+    }
+}
+
+private struct GuidanceBanner: View {
+    var message: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .frame(width: 22)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Focused scan required")
+                    .font(.callout.weight(.medium))
+
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+        .padding(14)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        }
     }
 }
 
@@ -554,7 +672,7 @@ private struct UtilityDestinationView: View {
                 primaryLabel: primaryLabel,
                 secondaryValue: secondaryValue,
                 secondaryLabel: secondaryLabel,
-                actionTitle: actionTitle
+                actionTitle: nil
             )
 
             Divider()
@@ -629,17 +747,6 @@ private struct UtilityDestinationView: View {
             "review space"
         case .storageAnalyzer:
             "groups"
-        }
-    }
-
-    private var actionTitle: String {
-        switch utility {
-        case .duplicatesFinder:
-            "Analyze"
-        case .uninstaller:
-            "Review Apps"
-        case .storageAnalyzer:
-            "Refresh"
         }
     }
 
@@ -757,7 +864,7 @@ private struct UtilityHeaderView: View {
     var primaryLabel: String
     var secondaryValue: String
     var secondaryLabel: String
-    var actionTitle: String
+    var actionTitle: String?
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
@@ -781,10 +888,12 @@ private struct UtilityHeaderView: View {
             HeaderValue(value: primaryValue, label: primaryLabel)
             HeaderValue(value: secondaryValue, label: secondaryLabel)
 
-            Button(actionTitle) {}
-                .controlSize(.large)
-                .buttonStyle(.bordered)
-                .disabled(true)
+            if let actionTitle {
+                Button(actionTitle) {}
+                    .controlSize(.large)
+                    .buttonStyle(.bordered)
+                    .disabled(true)
+            }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 18)
@@ -891,6 +1000,8 @@ private struct UtilityStatusRow: View {
 }
 
 private struct SettingsDestinationView: View {
+    var scanResult: ScanResult
+
     var body: some View {
         VStack(spacing: 0) {
             UtilityHeaderView(
@@ -902,7 +1013,7 @@ private struct SettingsDestinationView: View {
                 primaryLabel: "build",
                 secondaryValue: "Off",
                 secondaryLabel: "sandbox",
-                actionTitle: "Apply"
+                actionTitle: nil
             )
 
             Divider()
@@ -910,7 +1021,14 @@ private struct SettingsDestinationView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     UtilityStatusSection(title: "Permissions", rows: [
-                        UtilityStatusRowModel(icon: "externaldrive.badge.checkmark", title: "Full Disk Access target", detail: "/Applications/MacCleaner.app", value: "Stable", tint: .green),
+                        UtilityStatusRowModel(
+                            icon: fullDiskAccessIcon,
+                            title: "Full Disk Access",
+                            detail: fullDiskAccessDetail,
+                            value: fullDiskAccessValue,
+                            tint: fullDiskAccessTint
+                        ),
+                        UtilityStatusRowModel(icon: "externaldrive.badge.checkmark", title: "Stable app path", detail: "/Applications/MacCleaner.app", value: "Target", tint: .green),
                         UtilityStatusRowModel(icon: "signature", title: "Signing", detail: "Current debug app is signed to run locally.", value: "Ad hoc", tint: .orange)
                     ])
 
@@ -924,6 +1042,40 @@ private struct SettingsDestinationView: View {
             }
             .background(Color(nsColor: .textBackgroundColor))
         }
+    }
+
+    private var hasScanned: Bool {
+        scanResult.scannedPathCount > 0 || !scanResult.items.isEmpty || !scanResult.permissionErrors.isEmpty || !scanResult.skippedPaths.isEmpty
+    }
+
+    private var fullDiskAccessValue: String {
+        if !scanResult.permissionErrors.isEmpty {
+            return "Denied"
+        }
+
+        return hasScanned ? "Verified" : "Needs scan"
+    }
+
+    private var fullDiskAccessDetail: String {
+        if let issue = scanResult.permissionErrors.first {
+            return "Latest scan could not access \(issue.url.lastPathComponent). Recheck System Settings."
+        }
+
+        return hasScanned
+            ? "Latest scan completed without permission-denied folders."
+            : "Run a scan after granting access to verify permissions."
+    }
+
+    private var fullDiskAccessIcon: String {
+        scanResult.permissionErrors.isEmpty ? "checkmark.shield" : "lock.trianglebadge.exclamationmark"
+    }
+
+    private var fullDiskAccessTint: Color {
+        if !scanResult.permissionErrors.isEmpty {
+            return .orange
+        }
+
+        return hasScanned ? .green : .secondary
     }
 }
 
@@ -1360,6 +1512,8 @@ private struct UtilityDetailsInspector: View {
 }
 
 private struct SettingsDetailsInspector: View {
+    var scanResult: ScanResult
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Details")
@@ -1383,7 +1537,7 @@ private struct SettingsDetailsInspector: View {
             }
 
             InspectorSection(title: "Full Disk Access") {
-                Text("Grant access to the stable installed copy at /Applications/MacCleaner.app.")
+                Text(fullDiskAccessDetail)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -1405,6 +1559,22 @@ private struct SettingsDetailsInspector: View {
             Spacer()
         }
         .padding(26)
+    }
+
+    private var hasScanned: Bool {
+        scanResult.scannedPathCount > 0 || !scanResult.items.isEmpty || !scanResult.permissionErrors.isEmpty || !scanResult.skippedPaths.isEmpty
+    }
+
+    private var fullDiskAccessDetail: String {
+        if let issue = scanResult.permissionErrors.first {
+            return "Latest scan hit a permission denial at \(issue.url.path(percentEncoded: false)). Recheck Full Disk Access for /Applications/MacCleaner.app."
+        }
+
+        if hasScanned {
+            return "Latest scan completed without permission-denied folders. Keep testing the stable installed copy at /Applications/MacCleaner.app."
+        }
+
+        return "Run a scan after granting access to verify the stable installed copy at /Applications/MacCleaner.app."
     }
 }
 

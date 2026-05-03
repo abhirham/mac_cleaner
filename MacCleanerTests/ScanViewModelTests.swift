@@ -74,7 +74,7 @@ final class ScanViewModelTests: XCTestCase {
             action: .permanentDelete
         )
         let scanner = ScanRunner { _, _, _, _, progress in
-            await progress?(ScanProgress(scannedPathCount: 3, currentPath: lateItem.path))
+            await progress?(ScanProgress(scannedPathCount: 3, currentPath: lateItem.path, items: [lateItem]))
             await gate.wait()
             return ScanResult(scannedAt: testReferenceDate, items: [lateItem], scannedPathCount: 10)
         }
@@ -95,6 +95,72 @@ final class ScanViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.runState, .cancelled)
         XCTAssertTrue(viewModel.scanResult.items.isEmpty)
         XCTAssertNil(viewModel.selectedItemID)
+        XCTAssertFalse(viewModel.canClean)
+    }
+
+    func testCancelRestoresPreviousCompletedScanInsteadOfLeavingPartialRowsCleanable() async throws {
+        let gate = ScanCompletionGate()
+        let previousItem = scanItem(
+            displayName: "Previous Cache",
+            path: homeDirectory.appending(path: "Library/Caches/Previous", directoryHint: .isDirectory),
+            byteSize: 80,
+            allocatedSize: 96,
+            action: .permanentDelete,
+            includedPaths: [
+                CleanupPath(
+                    url: homeDirectory.appending(path: "Library/Caches/Previous/cache.db"),
+                    byteSize: 80,
+                    allocatedSize: 96
+                )
+            ]
+        )
+        let partialItem = scanItem(
+            displayName: "Partial Cache",
+            path: homeDirectory.appending(path: "Library/Caches/Partial", directoryHint: .isDirectory),
+            byteSize: 40,
+            allocatedSize: 64,
+            action: .permanentDelete,
+            includedPaths: [
+                CleanupPath(
+                    url: homeDirectory.appending(path: "Library/Caches/Partial/cache.db"),
+                    byteSize: 40,
+                    allocatedSize: 64
+                )
+            ]
+        )
+        let testReferenceDate = referenceDate
+        let scanner = ScanRunner { _, _, _, _, progress in
+            await progress?(ScanProgress(scannedPathCount: 5, currentPath: partialItem.path, items: [partialItem]))
+            await gate.wait()
+            return ScanResult(scannedAt: testReferenceDate, items: [partialItem], scannedPathCount: 20)
+        }
+        let viewModel = ScanViewModel(
+            scanResult: ScanResult(scannedAt: referenceDate, items: [previousItem], scannedPathCount: 12),
+            scanner: scanner,
+            dateProvider: { self.referenceDate },
+            homeDirectory: homeDirectory,
+            cleanupExecutor: MockCleanupExecutor().runner
+        )
+
+        XCTAssertEqual(viewModel.runState, .scanCompleted)
+        XCTAssertTrue(viewModel.canClean)
+
+        let task = try XCTUnwrap(viewModel.scan())
+        let didPublishPartial = await eventually {
+            viewModel.scanResult.items.map(\.id) == [partialItem.id]
+        }
+        XCTAssertTrue(didPublishPartial)
+
+        viewModel.cancel()
+
+        await gate.release()
+        await task.value
+
+        XCTAssertEqual(viewModel.runState, .scanCompleted)
+        XCTAssertEqual(viewModel.statusText, "Cancelled - restored previous scan")
+        XCTAssertEqual(viewModel.scanResult.items.map(\.id), [previousItem.id])
+        XCTAssertEqual(viewModel.selectedItemID, previousItem.id)
+        XCTAssertTrue(viewModel.canClean)
     }
 
     func testSelectionTotalsFiltersAndInformationalRowsUseRealScanItems() throws {
@@ -148,6 +214,46 @@ final class ScanViewModelTests: XCTestCase {
 
         viewModel.selectSidebar(.filter(.reviewItems))
         XCTAssertEqual(viewModel.visibleItems.map(\.id), [reviewItem.id, infoItem.id])
+    }
+
+    func testCleanPlanUsesVisibleSelectionWhenScopeOrFilterIsActive() throws {
+        let safeItem = scanItem(
+            displayName: "Stale User Caches",
+            path: homeDirectory.appending(path: "Library/Caches", directoryHint: .isDirectory),
+            byteSize: 100,
+            allocatedSize: 128,
+            isSelected: true,
+            action: .permanentDelete
+        )
+        let largeItem = scanItem(
+            displayName: "Large Old Files",
+            path: homeDirectory.appending(path: "Movies/Large.mov"),
+            byteSize: 2_000_000_000,
+            allocatedSize: 2_000_000_000,
+            isSelected: false,
+            category: .unusedReview,
+            risk: .review,
+            action: .moveToTrash
+        )
+        let viewModel = ScanViewModel(
+            scanResult: ScanResult(scannedAt: referenceDate, items: [safeItem, largeItem], scannedPathCount: 2),
+            scanner: ScanRunner { _, _, _, _, _ in .empty },
+            dateProvider: { self.referenceDate },
+            homeDirectory: homeDirectory,
+            cleanupExecutor: MockCleanupExecutor().runner
+        )
+
+        XCTAssertTrue(viewModel.canClean)
+
+        viewModel.selectSidebar(.scope(.largeFiles))
+        XCTAssertEqual(viewModel.displayedItems.map(\.id), [largeItem.id])
+        XCTAssertEqual(viewModel.displayedSelectedReclaimable, 0)
+        XCTAssertFalse(viewModel.canClean)
+
+        viewModel.setSelection(for: largeItem.id, isSelected: true)
+        XCTAssertTrue(viewModel.canClean)
+        XCTAssertEqual(viewModel.confirmationSummary.moveToTrash.targetCount, 1)
+        XCTAssertEqual(viewModel.confirmationSummary.permanentDelete.targetCount, 0)
     }
 
     func testCleanupRemovesSuccessfulRowsFromCurrentScanState() async throws {

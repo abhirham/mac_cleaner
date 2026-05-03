@@ -36,6 +36,12 @@ Use Apple and tool-author guidance as the safety line:
 
 Create a native SwiftUI app with App Sandbox disabled for this personal utility build. Use normal macOS privacy prompts and an optional Full Disk Access guidance screen only when broader folders are denied.
 
+## Issue-First Fix Workflow
+
+Before fixing scanner, cleanup, UI, or install-readiness problems, Codex must first audit the current app behavior and update `issues.md` with only the remaining open issues. Remove completed/stale items from `issues.md` during that audit so the file is the live source of truth for the next implementation pass.
+
+After `issues.md` is current, fix the listed issues in priority order, starting with safety and destructive-action risks before polish or feature depth. As each issue is fixed and verified, remove it from `issues.md`; do not leave checked-off completed items behind unless the user explicitly asks for a historical checklist. Run the appropriate tests/build after fixes, and for manual app testing refresh `/Applications/MacCleaner.app` through the stable install workflow.
+
 ## Full Disk Access Development Workflow
 
 macOS Full Disk Access is tracked by TCC against the launched app bundle identity and signing state. Rebuilt development apps inside `DerivedData` can lose access because the bundle is disposable and may be re-signed or replaced in a way macOS treats as a different app.

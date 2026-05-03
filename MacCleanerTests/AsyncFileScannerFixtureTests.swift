@@ -346,6 +346,17 @@ final class AsyncFileScannerFixtureTests: XCTestCase {
         XCTAssertTrue(fixture.containsItem(in: result, including: safariCache))
         XCTAssertTrue(fixture.containsItem(in: result, including: thirdPartyCache))
     }
+
+    func testSystemManagedTemporaryContainersAreNotFullDiskAccessIssues() {
+        let serviceTemporaryItems = URL(filePath: "/private/var/folders/zr/example/T/com.apple.AMSUIPaymentViewService/TemporaryItems")
+        let directTemporaryItems = URL(filePath: "/private/var/folders/zr/example/T/TemporaryItems")
+        let deniedLibrary = URL(filePath: "/Users/example/Library/Mail")
+
+        XCTAssertTrue(ScannerTraversalIssueClassifier.isSystemManagedTemporaryContainer(serviceTemporaryItems))
+        XCTAssertTrue(ScannerTraversalIssueClassifier.isSystemManagedTemporaryContainer(directTemporaryItems))
+        XCTAssertFalse(ScannerTraversalIssueClassifier.isSystemManagedTemporaryContainer(deniedLibrary))
+        XCTAssertFalse(ScannerTraversalIssueClassifier.systemManagedTemporaryContainerReason.localizedCaseInsensitiveContains("Full Disk Access"))
+    }
 }
 
 private actor ScanProgressRecorder {
